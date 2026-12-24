@@ -1,8 +1,10 @@
-// Telecontact Connect - WhatsApp webhook, first test version.
-// No database yet: nothing is stored, and Meta retries are not deduplicated.
+// Telecontact Connect - WhatsApp webhook.
 import crypto from 'node:crypto';
+import { start, prompt, step, confirmation, needOf } from '../lib/flow.js';
+import { db } from '../lib/db.js';
 
 const GRAPH = 'https://graph.facebook.com/v25.0';
+const DAY = 24 * 60 * 60 * 1000;
 
 // Meta calls this once to verify the webhook URL.
 export async function GET(request) {
@@ -26,7 +28,16 @@ export async function POST(request) {
       if (value.metadata?.phone_number_id !== process.env.PHONE_NUMBER_ID) continue;
       for (const message of value.messages ?? []) {
         // Safety lock: answer only the listed tester numbers.
-        if (isAllowed(message.from)) await handle(message);
+        if (!isAllowed(message.from)) continue;
+        // Meta can deliver the same message twice.
+        if (!(await db.claim(message.id))) continue;
+        try {
+          await handle(message);
+        } catch (error) {
+          console.error('Processing failed:', error.message);
+          await db.release(message.id);
+          return new Response('Retry', { status: 500 }); // Meta will send it again.
+        }
       }
     }
   }
@@ -52,65 +63,73 @@ function validSignature(raw, header) {
 }
 
 async function handle(message) {
-  const reply = message.interactive?.button_reply?.id ?? message.interactive?.list_reply?.id;
-  if (reply === 'continue') return send(message.from, intentList());
-  if (reply?.startsWith('intent_')) {
-    return send(message.from, null, 'Test réussi : votre choix a bien été reçu.');
+  const reply = message.interactive?.button_reply ?? message.interactive?.list_reply;
+  const input = { button: reply?.id, text: message.text?.body };
+  const wa = message.from;
+  const saved = await db.getConversation(wa);
+  const finished = saved && ['DONE', 'CLOSED'].includes(saved.state);
+  const fresh = !saved ||
+    Date.now() - Date.parse(saved.updated_at) > DAY ||
+    /^(nouvelle|recommencer)$/i.test((input.text ?? '').trim()) ||
+    (finished && saved.data.company !== company());
+
+  let id = saved?.id;
+  let result;
+  if (fresh) {
+    id = crypto.randomUUID();
+    const conv = start(wa, company());
+    result = { ...conv, out: [prompt(conv)] };
+  } else {
+    result = step(saved, input);
   }
-  return send(message.from, welcome(process.env.TEST_COMPANY || 'Société Test'));
+
+  if (result.consent) await db.addConsent({ conversation_id: id, wa_number: wa, ...result.consent });
+  if (result.createLead) {
+    const d = result.data;
+    const lead = await db.createLead({
+      conversation_id: id, company_name: d.company, intent: d.intent, need: needOf(d), details: d,
+      customer_name: d.name, contact_phone: d.phone, wa_number: wa, share_with_others: d.others,
+    });
+    result.data = { ...d, reference: lead.reference };
+    result.out = [confirmation(d, lead.reference)];
+  }
+  await db.saveConversation(saved, { wa_number: wa, id, state: result.state, data: result.data });
+
+  // After a refusal or STOP, keep no transcript.
+  if (result.refused) await db.deleteMessages(id);
+  else await db.addMessage(id, 'IN', reply?.title ?? input.text ?? `[${message.type}]`);
+
+  for (const out of result.out) {
+    if ((await send(wa, out)) && !result.refused) await db.addMessage(id, 'OUT', out.body).catch(() => {});
+  }
 }
 
-function welcome(company) {
-  return {
-    type: 'button',
-    body: {
-      text: `Bonjour et bienvenue sur Telecontact.ma !
+const company = () => process.env.TEST_COMPANY || 'Société Test';
 
-Vous souhaitez contacter *${company}*.
-
-Nous allons recueillir votre demande et faciliter votre mise en relation avec cette entreprise.
-
-*Souhaitez-vous poursuivre ?*
-
-Vous échangez avec l'assistant Telecontact, un service opéré par EDICOM, et non directement avec l'entreprise.`,
-    },
-    footer: { text: 'https://www.telecontact.ma/service_whatsapp' },
-    action: { buttons: [{ type: 'reply', reply: { id: 'continue', title: 'OUI, CONTINUER' } }] },
-  };
+export function payload(m) {
+  if (m.type === 'text') return { type: 'text', text: { body: m.body } };
+  const interactive = m.type === 'list'
+    ? { type: 'list', body: { text: m.body },
+        action: { button: 'Choisir', sections: [{ rows: m.rows.map(([id, title]) => ({ id, title })) }] } }
+    : { type: 'button', body: { text: m.body },
+        action: { buttons: m.list.map(([id, title]) => ({ type: 'reply', reply: { id, title } })) } };
+  if (m.footer) interactive.footer = { text: m.footer };
+  return { type: 'interactive', interactive };
 }
 
-function intentList() {
-  return {
-    type: 'list',
-    body: { text: "*Quel est votre besoin aujourd'hui ?*\n\nChoisissez une option :" },
-    action: {
-      button: 'Choisir',
-      sections: [{
-        rows: [
-          { id: 'intent_price', title: 'Demander un prix / devis' },
-          { id: 'intent_info', title: 'Demander une information' },
-          { id: 'intent_callback', title: 'Être rappelé' },
-        ],
-      }],
-    },
-  };
-}
-
-async function send(to, interactive, text) {
-  const content = interactive
-    ? { type: 'interactive', interactive }
-    : { type: 'text', text: { body: text } };
+async function send(to, message) {
   const res = await fetch(`${GRAPH}/${process.env.PHONE_NUMBER_ID}/messages`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${process.env.WHATSAPP_TOKEN}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ messaging_product: 'whatsapp', to, ...content }),
+    body: JSON.stringify({ messaging_product: 'whatsapp', to, ...payload(message) }),
   });
   // Log Meta's error code only, never the phone number or the message.
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     console.error('WhatsApp send failed', res.status, err.error?.code);
   }
+  return res.ok;
 }

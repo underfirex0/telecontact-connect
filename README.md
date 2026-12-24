@@ -1,4 +1,7 @@
-Environment variables (set in Vercel > Project > Settings > Environment Variables):
-WHATSAPP_TOKEN, APP_SECRET, VERIFY_TOKEN, PHONE_NUMBER_ID, ALLOWED_NUMBERS (required: tester numbers with country code, comma-separated; empty = the bot answers nobody), TEST_COMPANY (optional)
+# Telecontact Connect
 
-Webhook URL: https://<production-domain>/api/webhook
+1. Supabase > SQL Editor: run `supabase/schema.sql` once.
+2. Vercel environment variables: WHATSAPP_TOKEN, APP_SECRET, VERIFY_TOKEN, PHONE_NUMBER_ID,
+   ALLOWED_NUMBERS (empty = the bot answers nobody), TEST_COMPANY (optional).
+   Supabase adds SUPABASE_SERVICE_ROLE_KEY and the Supabase URL itself.
+3. Webhook URL: https://<production-domain>/api/webhook
