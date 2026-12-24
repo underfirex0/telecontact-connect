@@ -1,0 +1,6 @@
+{
+  "name": "telecontact-connect",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" }
+}
