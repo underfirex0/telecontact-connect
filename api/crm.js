@@ -2,6 +2,7 @@
 import { rest, all, one, insert, update, remove, db } from '../lib/db.js';
 import { login, currentUser, loggedOut } from '../lib/auth.js';
 import { send } from '../lib/whatsapp.js';
+import { TO_CHECK, addToDirectory } from '../lib/directory.js';
 import * as wf from '../lib/workflow.js';
 
 const DAY = 24 * 3600e3;
@@ -259,14 +260,35 @@ const actions = {
     const lead = await getLead(body.id);
     const company = num(body.company) && (await one(`companies?id=eq.${num(body.company)}`));
     if (!company) throw new Refused('Choisissez une entreprise.');
-    if (lead.company_id || lead.erased_at) throw new Refused('Cette demande est déjà associée. Actualisez.', 409);
+    // A company added automatically may turn out to be a misspelling of an existing one.
+    const current = lead.company_id && (await one(`companies?id=eq.${lead.company_id}`));
+    if (lead.erased_at || (current && (!current.notes.startsWith(TO_CHECK) || current.id === company.id))) {
+      throw new Refused('Cette demande est déjà associée. Actualisez.', 409);
+    }
     await update(`leads?id=eq.${lead.id}`, { company_id: company.id, updated_at: new Date().toISOString() });
     await event(lead.id, user.email, 'NOTE', `Associée à ${company.name} dans l’annuaire`);
+    // Remove the automatic entry if nothing else uses it.
+    if (current) {
+      const used = await Promise.all(['leads', 'disclosures', 'clicks'].map((t) => one(`${t}?company_id=eq.${current.id}&select=company_id`)));
+      if (!used.some(Boolean)) await remove(`companies?id=eq.${current.id}`);
+    }
+    return {};
+  },
+
+  // For requests saved before their company was in the directory.
+  async add_company(user, body) {
+    const lead = await getLead(body.id);
+    if (lead.company_id || lead.erased_at) throw new Refused('Cette demande est déjà associée. Actualisez.', 409);
+    const id = await addToDirectory(lead.company_name);
+    if (!id) throw new Refused('Une entreprise porte déjà ce nom : utilisez « Associer ».', 409);
+    await update(`leads?id=eq.${lead.id}`, { company_id: id, updated_at: new Date().toISOString() });
+    await event(lead.id, user.email, 'NOTE', 'Entreprise ajoutée à l’annuaire');
     return {};
   },
 
   async save_company(user, body) {
     const row = companyRow(body.company ?? {});
+    row.notes = row.notes.replace(TO_CHECK, '').trim();
     const id = num(body.id);
     const saved = id ? (await update(`companies?id=eq.${id}`, row))[0] : await insert('companies', row);
     if (!saved) throw new Refused('Entreprise introuvable.', 404);

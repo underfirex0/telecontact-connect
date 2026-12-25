@@ -60,7 +60,7 @@ export async function companies(_, reload) {
     box.replaceChildren(rows.length ? el('div', { class: 'list' }, rows.map((c) => el('a', { class: 'item', href: `#/entreprise/${c.id}` },
       el('div', {}, el('b', {}, c.name), el('div', { class: 'muted small' }, [c.activity, c.city].filter(Boolean).join(', ') || 'À compléter')),
       el('div', { class: 'muted small' }, `${c.clicks} clic(s), ${c.leads} demande(s)`),
-      el('div', { class: 'end' }, !c.active && el('span', { class: 'pill red' }, 'Bouton désactivé'), subscriptionPill(c.subscription)))))
+      el('div', { class: 'end' }, c.notes.startsWith('Ajoutée automatiquement') && el('span', { class: 'pill amber' }, 'À vérifier'), !c.active && el('span', { class: 'pill red' }, 'Bouton désactivé'), subscriptionPill(c.subscription)))))
       : all.length ? empty('Aucune entreprise trouvée', 'Changez la recherche ou le filtre.')
         : empty('Aucune entreprise pour l’instant', 'Ajoutez une entreprise pour créer le bouton WhatsApp de sa fiche Telecontact.',
           el('button', { class: 'primary', onclick: () => editor(null, open) }, 'Ajouter une entreprise')));

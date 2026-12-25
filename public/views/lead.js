@@ -116,7 +116,7 @@ function need({ lead }) {
 
 async function linkCompany({ lead }, reload) {
   const { companies } = await get('companies');
-  const options = Object.fromEntries(companies.map((c) => [String(c.id), [c.name, c.city].filter(Boolean).join(' – ')]));
+  const options = Object.fromEntries(companies.filter((c) => c.id !== lead.company_id).map((c) => [String(c.id), [c.name, c.city].filter(Boolean).join(' – ')]));
   const pick = select(options, '', { required: true }, 'Choisir une entreprise');
   dialog('Associer à l’annuaire', [
     el('p', {}, `Le client a écrit « ${lead.company_name} ». Choisissez seulement s’il s’agit bien de la même entreprise : il a autorisé la transmission à celle-ci.`),
@@ -138,7 +138,12 @@ function companyCard(data, reload) {
         company.contact_person && ` (${company.contact_person})`) : el('p', { class: 'muted' }, 'Aucun téléphone enregistré.'),
       company.whatsapp && el('p', { class: 'muted small' }, `WhatsApp : ${company.whatsapp}`))
       : el('div', { class: 'stack' }, el('p', { class: 'muted small' }, 'Cette entreprise n’est pas dans votre annuaire.'),
-        !lead.erased_at && el('div', {}, el('button', { onclick: (e) => busy(e.currentTarget, () => linkCompany(data, reload)) }, 'Associer à une entreprise'))),
+        !lead.erased_at && el('div', { class: 'actions' },
+          el('button', { onclick: (e) => busy(e.currentTarget, async () => { await post('add_company', { id: lead.id }); toast('Ajoutée à l’annuaire'); await reload(); }) }, 'Ajouter à l’annuaire'),
+          el('button', { onclick: (e) => busy(e.currentTarget, () => linkCompany(data, reload)) }, 'Associer à une existante'))),
+    company?.notes.startsWith('Ajoutée automatiquement') && !lead.erased_at && el('div', { class: 'stack' },
+      el('p', { class: 'small' }, el('span', { class: 'pill amber' }, 'À vérifier'), ' Nom écrit par le client. Complétez sa fiche, ou :'),
+      el('div', {}, el('button', { onclick: (e) => busy(e.currentTarget, () => linkCompany(data, reload)) }, 'C’est une entreprise déjà enregistrée'))),
     !lead.erased_at && el('details', { open: ['ASSIGNED', 'CALL_ATTEMPTED'].includes(lead.status) },
       el('summary', {}, 'Texte pour l’appel'), el('div', { class: 'script' }, script),
       el('button', { onclick: () => copy(script) }, 'Copier le texte')),

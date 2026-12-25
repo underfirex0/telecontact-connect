@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { start, prompt, step, confirmation, needOf } from '../lib/flow.js';
 import { db, one, all, update, rest } from '../lib/db.js';
 import { send, payload } from '../lib/whatsapp.js';
+import { inDirectory, addToDirectory, norm } from '../lib/directory.js';
 
 export { payload };
 const DAY = 24 * 60 * 60 * 1000;
@@ -69,16 +70,6 @@ async function delivery({ id, status }) {
   const lower = Object.keys(RANK).filter((k) => RANK[k] < RANK[status]);
   await rest(`messages?wa_id=eq.${encodeURIComponent(id)}&or=(status.is.null,status.in.(${lower.join(',')}))`,
     { method: 'PATCH', body: { status } });
-}
-
-const norm = (s) => String(s ?? '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-
-// The directory company with this exact name (accents, capitals and punctuation aside).
-// Two with the same name: the one in the client's city, otherwise the team decides.
-async function inDirectory(name, city) {
-  const same = (await all('companies?active=is.true&select=id,name,city')).filter((c) => norm(c.name) === norm(name));
-  const found = same.length > 1 ? same.filter((c) => city && norm(c.city) === norm(city)) : same;
-  return found.length === 1 ? { company: found[0].name, companyId: found[0].id } : null;
 }
 
 // Which company the pre-written message is about: by its reference first, otherwise by its name.
@@ -161,6 +152,11 @@ async function handle(message) {
   if (result.consent) await db.addConsent({ conversation_id: id, wa_number: wa, ...result.consent });
   if (result.createLead) {
     const d = result.data;
+    // An unknown company joins the directory once the client has agreed. A failure must not lose the request.
+    if (!d.companyId) {
+      const added = await addToDirectory(d.company).catch((e) => void console.error('Directory failed:', e.message));
+      if (added) d.companyId = added;
+    }
     const lead = await db.createLead({
       conversation_id: id, company_id: d.companyId ?? null, company_name: d.company, intent: d.intent,
       need: needOf(d), details: d, customer_name: d.name, contact_phone: d.phone, wa_number: wa,
