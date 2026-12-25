@@ -114,7 +114,18 @@ function need({ lead }) {
     lead.contact_phone && el('div', { class: 'actions' }, el('button', { onclick: () => copy('+' + lead.contact_phone) }, 'Copier le numéro')));
 }
 
-function companyCard(data) {
+async function linkCompany({ lead }, reload) {
+  const { companies } = await get('companies');
+  const options = Object.fromEntries(companies.map((c) => [String(c.id), [c.name, c.city].filter(Boolean).join(' – ')]));
+  const pick = select(options, '', { required: true }, 'Choisir une entreprise');
+  dialog('Associer à l’annuaire', [
+    el('p', {}, `Le client a écrit « ${lead.company_name} ». Choisissez seulement s’il s’agit bien de la même entreprise : il a autorisé la transmission à celle-ci.`),
+    field('Entreprise', pick),
+    el('p', { class: 'muted small' }, 'Absente de la liste ? Ajoutez-la d’abord dans Entreprises.'),
+  ], 'Associer', async () => { await post('link_company', { id: lead.id, company: pick.value }); toast('Entreprise associée'); await reload(); });
+}
+
+function companyCard(data, reload) {
   const { lead, company, script, companyMessage, guide } = data;
   // The client's details are offered for sending only when the rules allow it.
   const mayShare = guide.actions.some((a) => a.id === 'disclose') || ['ROUTED_SELECTED', 'PROSPECT_CONTACTED'].includes(lead.status);
@@ -126,7 +137,8 @@ function companyCard(data) {
       company.phone ? el('p', {}, el('a', { class: 'phone', href: `tel:${company.phone.replace(/\s/g, '')}` }, company.phone),
         company.contact_person && ` (${company.contact_person})`) : el('p', { class: 'muted' }, 'Aucun téléphone enregistré.'),
       company.whatsapp && el('p', { class: 'muted small' }, `WhatsApp : ${company.whatsapp}`))
-      : el('p', { class: 'muted small' }, 'Cette entreprise n’est pas dans votre annuaire.'),
+      : el('div', { class: 'stack' }, el('p', { class: 'muted small' }, 'Cette entreprise n’est pas dans votre annuaire.'),
+        !lead.erased_at && el('div', {}, el('button', { onclick: (e) => busy(e.currentTarget, () => linkCompany(data, reload)) }, 'Associer à une entreprise'))),
     !lead.erased_at && el('details', { open: ['ASSIGNED', 'CALL_ATTEMPTED'].includes(lead.status) },
       el('summary', {}, 'Texte pour l’appel'), el('div', { class: 'script' }, script),
       el('button', { onclick: () => copy(script) }, 'Copier le texte')),
@@ -200,6 +212,6 @@ export async function lead(id, reload) {
     route(data),
     el('div', { class: 'cols lead' },
       el('div', { class: 'stack' }, nextStep(data, reload), need(data), chat(data, reload)),
-      el('div', { class: 'stack' }, companyCard(data), side(data, reload))),
+      el('div', { class: 'stack' }, companyCard(data, reload), side(data, reload))),
   ];
 }

@@ -11,9 +11,8 @@ WhatsApp lead qualification and follow-up for Telecontact.ma, operated by EDICOM
 
 ## Vercel environment variables
 VERIFY_TOKEN, APP_SECRET, WHATSAPP_TOKEN, PHONE_NUMBER_ID, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY,
-ALLOWED_NUMBERS (testers, comma-separated; `*` = everybody, only after legal clearance),
+ALLOWED_NUMBERS (testers, comma-separated; `*` = everybody),
 CRM_EMAILS (who can sign in), CRM_ADMINS (optional: who can import, change settings and erase),
-TEST_COMPANY (optional: company used when a message has no reference),
 WA_NUMBER (optional: the WhatsApp number of the button, default 212664385694).
 
 ## Not built yet

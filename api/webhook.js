@@ -1,18 +1,11 @@
 // Telecontact Connect - WhatsApp webhook.
 import crypto from 'node:crypto';
 import { start, prompt, step, confirmation, needOf } from '../lib/flow.js';
-import { db, one, update, rest } from '../lib/db.js';
+import { db, one, all, update, rest } from '../lib/db.js';
 import { send, payload } from '../lib/whatsapp.js';
 
 export { payload };
 const DAY = 24 * 60 * 60 * 1000;
-
-const NO_LISTING = `Bonjour et bienvenue sur Telecontact.ma !
-
-Pour contacter une entreprise, merci d'utiliser le bouton WhatsApp sur sa fiche Telecontact.ma.
-
-Service de mise en relation opéré par EDICOM.`;
-const EXPIRED = `Ce lien a expiré. Merci de revenir sur la fiche de l'entreprise sur Telecontact.ma et d'appuyer de nouveau sur le bouton WhatsApp.`;
 
 // Meta calls this once to verify the webhook URL.
 export async function GET(request) {
@@ -38,7 +31,7 @@ export async function POST(request) {
       for (const s of value.statuses ?? []) await delivery(s).catch((e) => console.error('Status failed:', e.message));
       for (const message of value.messages ?? []) {
         // Safety lock: answer only the listed tester numbers.
-        if (!isAllowed(message.from)) continue;
+        if (!message.from || !isAllowed(message.from)) continue;
         // Meta can deliver the same message twice.
         if (!(await db.claim(message.id))) continue;
         try {
@@ -78,14 +71,28 @@ async function delivery({ id, status }) {
     { method: 'PATCH', body: { status } });
 }
 
-// Finds the company behind the reference in the pre-filled message.
-async function referral(text) {
+const norm = (s) => String(s ?? '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+// The directory company with this exact name (accents, capitals and punctuation aside).
+// Two with the same name: the one in the client's city, otherwise the team decides.
+async function inDirectory(name, city) {
+  const same = (await all('companies?active=is.true&select=id,name,city')).filter((c) => norm(c.name) === norm(name));
+  const found = same.length > 1 ? same.filter((c) => city && norm(c.city) === norm(city)) : same;
+  return found.length === 1 ? { company: found[0].name, companyId: found[0].id } : null;
+}
+
+// Which company the pre-written message is about: by its reference first, otherwise by its name.
+async function detect(text) {
   const ref = /r[ée]f[ée]rence\s*:\s*([A-Z0-9]{9})\b/i.exec(text ?? '')?.[1]?.toUpperCase();
-  if (!ref) return null;
-  const click = await one(`clicks?ref=eq.${ref}`);
-  if (!click || Date.parse(click.expires_at) < Date.now()) return { ref, expired: true };
-  const company = await one(`companies?id=eq.${click.company_id}&active=is.true`);
-  return company ? { ref, company: company.name, companyId: company.id } : { ref, expired: true };
+  const click = ref && (await one(`clicks?ref=eq.${ref}`));
+  if (click && Date.parse(click.expires_at) > Date.now()) {
+    const company = await one(`companies?id=eq.${click.company_id}&active=is.true`);
+    if (company) return { ref, company: company.name, companyId: company.id };
+  }
+  const written = /je\s+souhaite\s+contacter\s+(.+?)\s+via\s+telecontact/i.exec(text ?? '')?.[1];
+  const name = written?.replace(/[*_~`]/g, '').trim().slice(0, 80);
+  if (!name) return null;
+  return (await inDirectory(name)) ?? { company: name };
 }
 
 async function handle(message) {
@@ -94,9 +101,10 @@ async function handle(message) {
   const wa = message.from;
   const shown = reply?.title ?? input.text ?? `[${message.type}]`;
   const saved = await db.getConversation(wa);
-  const ref = await referral(input.text);
+  const link = await detect(input.text);
   const restart = /^(nouvelle|recommencer)$/i.test((input.text ?? '').trim());
-  const sameRef = ref && saved?.data.ref === ref.ref;
+  // The same pre-written message sent twice.
+  const repeated = link && saved && (link.ref ? link.ref === saved.data.ref : norm(link.company) === norm(saved.data.company));
   const finished = saved && ['DONE', 'CLOSED'].includes(saved.state);
 
   // STOP after a request was submitted: withdraw it, and keep the record of what was agreed.
@@ -112,37 +120,42 @@ async function handle(message) {
   }
 
   // A person from the team is handling this chat: the assistant stays silent.
-  if (saved?.data.human && !restart && (!ref || sameRef)) {
+  if (saved?.data.human && !restart && (!link || repeated)) {
     await db.addMessage(saved.id, 'IN', shown);
     await db.saveConversation(saved, { wa_number: wa, id: saved.id, state: saved.state, data: saved.data });
     await update(`leads?conversation_id=eq.${saved.id}`, { client_msg_at: new Date().toISOString() });
     return;
   }
 
-  const stale = saved && Date.now() - Date.parse(saved.updated_at) > DAY;
-  // A client writing days after a registered request is asking about it: keep it, and tell the team.
-  const fresh = !saved || restart || (ref && !sameRef) || (stale && saved.state !== 'DONE') ||
-    // The test company was renamed after the last request.
-    (finished && testCompany() && !saved.data.companyId && saved.data.company !== testCompany());
+  const quiet = saved ? Date.now() - Date.parse(saved.updated_at) : 0;
+  const fresh = !saved || restart ||
+    (link && (!repeated || (finished && !link.ref))) ||
+    // A client writing a few days after a registered request is asking about it: keep it and tell the team.
+    quiet > (saved.state === 'DONE' ? 7 * DAY : DAY);
 
   let id = saved?.id;
   let result;
   if (fresh) {
-    if (ref?.expired) return void (await send(wa, { type: 'text', body: EXPIRED }));
-    const target = ref ??
-      (saved?.data.companyId ? { company: saved.data.company, companyId: saved.data.companyId }
-        : testCompany() ? { company: testCompany() } : null);
-    if (!target) return void (await send(wa, { type: 'text', body: NO_LISTING }));
+    // NOUVELLE keeps the company that came from a listing. Without any, it is asked at the end.
+    const known = restart && saved?.data.company && !saved.data.typed
+      ? { company: saved.data.company, ...(saved.data.companyId && { companyId: saved.data.companyId }) } : null;
+    const { company, companyId, ref } = link ?? known ?? {};
     id = crypto.randomUUID();
-    const conv = start(wa, target.company, {
-      ...(target.companyId && { companyId: target.companyId }), ...(target.ref && { ref: target.ref }),
-    });
+    const conv = start(wa, company, { ...(companyId && { companyId }), ...(ref && { ref }) });
     result = { ...conv, out: [prompt(conv)] };
-    if (target.ref) await update(`clicks?ref=eq.${target.ref}`, { used_at: new Date().toISOString() });
-  } else if (sameRef && !finished) {
-    result = { state: saved.state, data: saved.data, out: [prompt(saved)] }; // pre-filled message sent twice
+    if (ref) await update(`clicks?ref=eq.${ref}`, { used_at: new Date().toISOString() });
+  } else if (repeated && !finished) {
+    result = { state: saved.state, data: saved.data, out: [prompt(saved)] };
   } else {
     result = step(saved, input);
+    // A company name typed by the client: match it with the directory before asking consent.
+    if (saved.state === 'COMPANY' && result.state === 'CONSENT') {
+      const match = await inDirectory(result.data.company, result.data.city);
+      if (match) {
+        Object.assign(result.data, match);
+        result.out = [prompt(result)];
+      }
+    }
   }
 
   if (result.consent) await db.addConsent({ conversation_id: id, wa_number: wa, ...result.consent });
@@ -175,12 +188,10 @@ async function handle(message) {
 async function track(id, { state, data, consent }) {
   const asked = ['CONSENT', 'OTHERS', 'DONE'].includes(state);
   await db.saveSession({
-    id, company_name: data.company, company_id: data.companyId ?? null,
+    id, company_name: data.company ?? '', company_id: data.companyId ?? null,
     ...(data.intent && { intent: data.intent }),
     ...((asked || consent) && { asked_consent: true }),
     ...(consent?.kind === 'SELECTED_COMPANY' && { consent: consent.granted }),
     ...(state === 'DONE' && { completed: true }),
   }).catch((e) => console.error('Statistics failed:', e.message));
 }
-
-const testCompany = () => process.env.TEST_COMPANY || '';

@@ -254,6 +254,17 @@ const actions = {
     return {};
   },
 
+  // The client typed a company name that did not match the directory: the team links it.
+  async link_company(user, body) {
+    const lead = await getLead(body.id);
+    const company = num(body.company) && (await one(`companies?id=eq.${num(body.company)}`));
+    if (!company) throw new Refused('Choisissez une entreprise.');
+    if (lead.company_id || lead.erased_at) throw new Refused('Cette demande est déjà associée. Actualisez.', 409);
+    await update(`leads?id=eq.${lead.id}`, { company_id: company.id, updated_at: new Date().toISOString() });
+    await event(lead.id, user.email, 'NOTE', `Associée à ${company.name} dans l’annuaire`);
+    return {};
+  },
+
   async save_company(user, body) {
     const row = companyRow(body.company ?? {});
     const id = num(body.id);
